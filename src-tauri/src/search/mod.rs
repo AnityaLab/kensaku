@@ -4081,6 +4081,121 @@ mod tests {
     }
 
     #[test]
+    fn proximity_ranking_is_invariant_under_swapped_operands() {
+        let temp = temp_index("near-symmetric-ranking");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        // Both docs have identical length (7 tokens):
+        // - more_pairs.txt has 4 adjacent (alpha, beta) pairs but only 2 `beta`s
+        // - fewer_pairs.txt has 3 adjacent (alpha, beta) pairs and 3 `beta`s
+        // Counting only matching occurrences of the last operand would rank
+        // fewer_pairs.txt above more_pairs.txt for `alpha near[0] beta` and
+        // flip the order for `beta near[0] alpha`.
+        let docs = [
+            (
+                "/tmp/kensaku/near-sym/more_pairs.txt",
+                "more_pairs.txt",
+                "alpha beta alpha x alpha beta alpha",
+            ),
+            (
+                "/tmp/kensaku/near-sym/fewer_pairs.txt",
+                "fewer_pairs.txt",
+                "beta alpha beta x y beta alpha",
+            ),
+            (
+                "/tmp/kensaku/near-sym/chain_more.txt",
+                "chain_more.txt",
+                "p p q r x p p q r",
+            ),
+            (
+                "/tmp/kensaku/near-sym/chain_fewer.txt",
+                "chain_fewer.txt",
+                "p q r r x p q r y",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .unwrap();
+            let mut file = entry(i as u64 + 1, path, name);
+            file.extension = Some("txt");
+            db.upsert(&file).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let forward = SearchDispatcher::search_response_fast(
+            "alpha near[0] beta",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let reversed = SearchDispatcher::search_response_fast(
+            "beta near[0] alpha",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+
+        let fwd_names: Vec<&str> = forward
+            .results
+            .iter()
+            .map(|r| r.filename.as_str())
+            .collect();
+        let rev_names: Vec<&str> = reversed
+            .results
+            .iter()
+            .map(|r| r.filename.as_str())
+            .collect();
+        assert_eq!(fwd_names, vec!["more_pairs.txt", "fewer_pairs.txt"]);
+        assert_eq!(rev_names, vec!["more_pairs.txt", "fewer_pairs.txt"]);
+        assert_eq!(forward.results[0].score, reversed.results[0].score);
+        assert_eq!(forward.results[1].score, reversed.results[1].score);
+
+        // 3-operand chain ranking must also be invariant under full chain reversal:
+        // - chain_more.txt ("p p q r x p p q r", 9 tokens): 4 chains under p near[1] q near[1] r
+        // - chain_fewer.txt ("p q r r x p q r y", 9 tokens): 3 chains under p near[1] q near[1] r
+        let chain_fwd = SearchDispatcher::search_response_fast(
+            "p near[1] q near[1] r",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let chain_rev = SearchDispatcher::search_response_fast(
+            "r near[1] q near[1] p",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let chain_fwd_names: Vec<&str> = chain_fwd
+            .results
+            .iter()
+            .map(|r| r.filename.as_str())
+            .collect();
+        let chain_rev_names: Vec<&str> = chain_rev
+            .results
+            .iter()
+            .map(|r| r.filename.as_str())
+            .collect();
+        assert_eq!(chain_fwd_names, vec!["chain_more.txt", "chain_fewer.txt"]);
+        assert_eq!(chain_rev_names, vec!["chain_more.txt", "chain_fewer.txt"]);
+        assert_eq!(chain_fwd.results[0].score, chain_rev.results[0].score);
+        assert_eq!(chain_fwd.results[1].score, chain_rev.results[1].score);
+    }
+
+    #[test]
     fn quoted_phrase_near_produces_snippet() {
         let temp = temp_index("near-snippet");
         let index = temp.index.as_ref().unwrap();

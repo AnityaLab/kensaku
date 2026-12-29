@@ -202,12 +202,13 @@ impl Query for ProximityQuery {
                 statistics_provider,
                 ..
             } => {
-                let scoring_terms: Vec<Term> = self
+                let mut scoring_terms: Vec<Term> = self
                     .operands
                     .iter()
                     .flatten()
                     .map(|&(idx, _)| self.unique_terms[idx].clone())
                     .collect();
+                scoring_terms.sort();
                 Some(Bm25Weight::for_terms(statistics_provider, &scoring_terms)?)
             }
             EnableScoring::Disabled { .. } => None,
@@ -325,15 +326,21 @@ impl Weight for ProximityWeight {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpanCount {
+    span: (u32, u32),
+    count: u32,
+}
+
 struct ProximityScorer {
     postings: Vec<SegmentPostings>,
     driver_order: Vec<usize>,
     operands: Vec<Vec<(usize, u32)>>,
     distances: Vec<u32>,
     pos_bufs: Vec<Vec<u32>>,
-    cur_spans: Vec<(u32, u32)>,
+    cur_spans: Vec<SpanCount>,
     next_spans: Vec<(u32, u32)>,
-    scratch_spans: Vec<(u32, u32)>,
+    scratch_spans: Vec<SpanCount>,
     cursors_buf: Vec<usize>,
     fieldnorm_reader: FieldNormReader,
     bm25_weight: Option<Bm25Weight>,
@@ -368,11 +375,17 @@ impl ProximityScorer {
             &self.operands[0],
             &self.pos_bufs,
             &mut self.cursors_buf,
-            &mut self.cur_spans,
+            &mut self.next_spans,
         );
-        if self.cur_spans.is_empty() {
+        if self.next_spans.is_empty() {
             return 0;
         }
+        self.cur_spans.clear();
+        self.cur_spans.extend(
+            self.next_spans
+                .iter()
+                .map(|&span| SpanCount { span, count: 1 }),
+        );
         for (step, &max_gap) in self.distances.iter().enumerate() {
             collect_operand_spans(
                 &self.operands[step + 1],
@@ -383,7 +396,7 @@ impl ProximityScorer {
             if self.next_spans.is_empty() {
                 return 0;
             }
-            filter_reachable_spans(
+            count_reachable_spans(
                 &self.cur_spans,
                 &self.next_spans,
                 max_gap,
@@ -394,7 +407,9 @@ impl ProximityScorer {
             }
             std::mem::swap(&mut self.cur_spans, &mut self.scratch_spans);
         }
-        self.cur_spans.len() as u32
+        self.cur_spans
+            .iter()
+            .fold(0u32, |acc, item| acc.saturating_add(item.count))
     }
 }
 
@@ -511,6 +526,7 @@ fn collect_operand_spans(
 /// True when two distinct spans `a` and `b` have at most `max_gap` intervening
 /// tokens between them (in either order). Identical spans never match so
 /// `alpha near[n] alpha` requires two separate occurrences.
+#[cfg(test)]
 fn spans_within_gap(a: (u32, u32), b: (u32, u32), max_gap: u32) -> bool {
     if a == b {
         return false;
@@ -525,30 +541,59 @@ fn spans_within_gap(a: (u32, u32), b: (u32, u32), max_gap: u32) -> bool {
     gap <= max_gap
 }
 
-/// Keeps every span in `next` that is within `max_gap` intervening tokens of at
-/// least one span in `prev`. Both inputs must be sorted by start position and
-/// fixed-width within each slice.
-fn filter_reachable_spans(
-    prev: &[(u32, u32)],
+/// Computes, for each span `b` in `next`, the saturated count of matching chains
+/// ending at `b` by summing `prev[i].count` over all `prev[i]` within `max_gap`
+/// intervening tokens of `b` (excluding exact self-spans `prev[i].span == b`).
+///
+/// Both inputs must be sorted by start position and fixed-width within each
+/// slice. Because `gap(a, b) <= max_gap` is equivalent to
+/// `a.1 + (max_gap + 1) >= b.0 && a.0 <= b.1 + (max_gap + 1)`, the matching
+/// indices form a monotone sliding window `[lo, hi)` in `prev`, running in
+/// `O(|prev| + |next|)` time. Accumulating the window sum in `u128` keeps
+/// window eviction and self-span subtraction exact even when individual counts
+/// saturate at `u32::MAX`.
+fn count_reachable_spans(
+    prev: &[SpanCount],
     next: &[(u32, u32)],
     max_gap: u32,
-    out: &mut Vec<(u32, u32)>,
+    out: &mut Vec<SpanCount>,
 ) {
     out.clear();
-    let mut i = 0usize;
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    let mut eq = 0usize;
+    let mut window_sum: u128 = 0;
     let gap_plus_one = u64::from(max_gap) + 1;
+
     for &b in next {
         let b_start = u64::from(b.0);
-        while i < prev.len() && u64::from(prev[i].1) + gap_plus_one < b_start {
-            i += 1;
+        let b_end = u64::from(b.1);
+        while hi < prev.len() && u64::from(prev[hi].span.0) <= b_end + gap_plus_one {
+            window_sum += u128::from(prev[hi].count);
+            hi += 1;
         }
-        if i >= prev.len() {
-            break;
+        while lo < hi && u64::from(prev[lo].span.1) + gap_plus_one < b_start {
+            window_sum -= u128::from(prev[lo].count);
+            lo += 1;
         }
-        let matched = spans_within_gap(prev[i], b, max_gap)
-            || (prev[i] == b && i + 1 < prev.len() && spans_within_gap(prev[i + 1], b, max_gap));
-        if matched {
-            out.push(b);
+        if lo == hi {
+            continue;
+        }
+        eq = eq.max(lo);
+        while eq < hi && prev[eq].span < b {
+            eq += 1;
+        }
+        let mut reachable = window_sum;
+        let mut k = eq;
+        while k < hi && prev[k].span == b {
+            reachable -= u128::from(prev[k].count);
+            k += 1;
+        }
+        if reachable > 0 {
+            out.push(SpanCount {
+                span: b,
+                count: reachable.min(u128::from(u32::MAX)) as u32,
+            });
         }
     }
 }
@@ -2746,6 +2791,298 @@ mod tests {
             .map(|m| m.filename)
             .collect();
         assert_eq!(fallback_hits, vec!["with_long.txt"]);
+    }
+
+    #[test]
+    fn proximity_match_count_and_bm25_score_are_symmetric_under_operand_reversal() {
+        let temp = temp_index("near-symmetric");
+        let index = temp.index.as_ref().unwrap();
+        // Equal-length docs (3 tokens each) so BM25 fieldnorm is identical.
+        add(
+            index,
+            "/tmp/kensaku/nsym/aba.txt",
+            "aba.txt",
+            "alpha beta alpha",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/bab.txt",
+            "bab.txt",
+            "beta alpha beta",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/single.txt",
+            "single.txt",
+            "alpha beta filler",
+        );
+        // 3-operand asymmetric chain doc:
+        // a at [0, 2], b at [1], c at [3, 5] -> with a near[0] b near[2] c:
+        // a@0->b@1 (gap 0), a@2->b@1 (gap 0); b@1->c@3 (gap 1 <= 2), b@1->c@5 (gap 3 > 2).
+        // Total valid chains = 2 (0->1->3 and 2->1->3).
+        // Also test a near[1] b near[1] c vs c near[1] b near[1] a on a doc with
+        // different multiplicities at each end:
+        // "a a b c" -> a:[0,1], b:[2], c:[3] -> both a@0 (gap 1) and a@1 (gap 0) reach b@2,
+        // and b@2 reaches c@3 (gap 0) => 2 chains in both directions.
+        add(
+            index,
+            "/tmp/kensaku/nsym/chain3.txt",
+            "chain3.txt",
+            "a a b c filler a b x c c",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/chain3_uneq.txt",
+            "chain3_uneq.txt",
+            "a b a x c",
+        );
+        // Self-proximity docs
+        add(
+            index,
+            "/tmp/kensaku/nsym/self_one.txt",
+            "self_one.txt",
+            "solo",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/self_two.txt",
+            "self_two.txt",
+            "solo mid solo",
+        );
+        add(
+            index,
+            "/tmp/kensaku/nsym/self_far.txt",
+            "self_far.txt",
+            "solo x y solo",
+        );
+        index.commit().unwrap();
+
+        let match_counts_by_name = |operands: &[&str], distances: &[u32]| -> HashMap<String, u32> {
+            let searcher = index.reader.searcher();
+            let op_tokens: Vec<Vec<(String, u32)>> = operands
+                .iter()
+                .map(|op| {
+                    op.split_whitespace()
+                        .enumerate()
+                        .map(|(i, t)| (t.to_string(), i as u32))
+                        .collect()
+                })
+                .collect();
+            let query = ProximityQuery::new(index.content_field, &op_tokens, distances.to_vec());
+            let weight = ProximityWeight {
+                field: query.field,
+                unique_terms: query.unique_terms.clone(),
+                operands: query.operands.clone(),
+                distances: query.distances.clone(),
+                bm25_weight: None,
+            };
+            let mut counts = HashMap::new();
+            for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
+                if let Some(mut scorer) = weight.build_scorer(seg_reader, 1.0).unwrap() {
+                    while scorer.doc() != TERMINATED {
+                        let doc_addr = tantivy::DocAddress::new(seg_ord as u32, scorer.doc());
+                        let doc: TantivyDocument = searcher.doc(doc_addr).unwrap();
+                        let name = doc
+                            .get_first(index.filename_field)
+                            .and_then(|v| v.as_str())
+                            .unwrap()
+                            .to_string();
+                        counts.insert(name, scorer.match_count);
+                        scorer.advance();
+                    }
+                }
+            }
+            counts
+        };
+
+        let ab_counts = match_counts_by_name(&["alpha", "beta"], &[0]);
+        let ba_counts = match_counts_by_name(&["beta", "alpha"], &[0]);
+        assert_eq!(ab_counts, ba_counts);
+        assert_eq!(ab_counts["aba.txt"], 2);
+        assert_eq!(ab_counts["bab.txt"], 2);
+        assert_eq!(ab_counts["single.txt"], 1);
+
+        let scores_by_name = |query: &str| -> HashMap<String, f32> {
+            index
+                .search(query, 10, None)
+                .into_iter()
+                .map(|m| (m.filename, m.score))
+                .collect()
+        };
+
+        let ab = scores_by_name("alpha near[0] beta");
+        let ba = scores_by_name("beta near[0] alpha");
+        assert_eq!(ab.len(), 3);
+        assert_eq!(ba.len(), 3);
+        assert_eq!(
+            ab["aba.txt"], ba["aba.txt"],
+            "aba.txt score must be identical for alpha near[0] beta vs beta near[0] alpha"
+        );
+        assert_eq!(
+            ab["bab.txt"], ba["bab.txt"],
+            "bab.txt score must be identical for alpha near[0] beta vs beta near[0] alpha"
+        );
+        assert_eq!(
+            ab["aba.txt"], ab["bab.txt"],
+            "alpha beta alpha and beta alpha beta both have 2 adjacent pairs and equal length"
+        );
+        assert!(
+            ab["aba.txt"] > ab["single.txt"],
+            "2-pair docs must outrank 1-pair doc of equal length"
+        );
+
+        // 3-operand chain reversal with both equal and unequal distances.
+        // chain3_uneq.txt ("a b a x c") has gap 2 between b@1 and c@4, so it
+        // matches a near[0] b near[2] c (count 2) but not a near[1] b near[1] c.
+        let fwd_eq_counts = match_counts_by_name(&["a", "b", "c"], &[1, 1]);
+        let rev_eq_counts = match_counts_by_name(&["c", "b", "a"], &[1, 1]);
+        assert_eq!(fwd_eq_counts, rev_eq_counts);
+        assert_eq!(fwd_eq_counts.len(), 1);
+        assert_eq!(fwd_eq_counts["chain3.txt"], 3);
+
+        let fwd_eq = scores_by_name("a near[1] b near[1] c");
+        let rev_eq = scores_by_name("c near[1] b near[1] a");
+        assert_eq!(fwd_eq.len(), 1);
+        assert_eq!(fwd_eq["chain3.txt"], rev_eq["chain3.txt"]);
+
+        // Under a near[0] b near[2] c on "a a b c filler a b x c c":
+        // valid chains are (1,2,3), (5,6,3), (5,6,8), (5,6,9) => 4.
+        let fwd_uneq_counts = match_counts_by_name(&["a", "b", "c"], &[0, 2]);
+        let rev_uneq_counts = match_counts_by_name(&["c", "b", "a"], &[2, 0]);
+        assert_eq!(fwd_uneq_counts, rev_uneq_counts);
+        assert_eq!(fwd_uneq_counts["chain3.txt"], 4);
+        assert_eq!(fwd_uneq_counts["chain3_uneq.txt"], 2);
+
+        let fwd_uneq = scores_by_name("a near[0] b near[2] c");
+        let rev_uneq = scores_by_name("c near[2] b near[0] a");
+        assert_eq!(fwd_uneq.len(), 2);
+        assert_eq!(fwd_uneq["chain3.txt"], rev_uneq["chain3.txt"]);
+        assert_eq!(fwd_uneq["chain3_uneq.txt"], rev_uneq["chain3_uneq.txt"]);
+
+        // Identical-operand self-proximity excludes a == b.
+        let self_counts = match_counts_by_name(&["solo", "solo"], &[1]);
+        assert_eq!(self_counts.len(), 1);
+        assert_eq!(self_counts["self_two.txt"], 2);
+        let self_hits: Vec<String> = index
+            .search("solo near[1] solo", 10, None)
+            .into_iter()
+            .map(|m| m.filename)
+            .collect();
+        assert_eq!(self_hits, vec!["self_two.txt"]);
+    }
+
+    #[test]
+    fn count_reachable_spans_matches_bruteforce_and_saturates_u32() {
+        let brute_force =
+            |prev: &[SpanCount], next: &[(u32, u32)], max_gap: u32| -> Vec<SpanCount> {
+                let mut out = Vec::new();
+                for &b in next {
+                    let mut sum: u128 = 0;
+                    for p in prev {
+                        if spans_within_gap(p.span, b, max_gap) {
+                            sum += u128::from(p.count);
+                        }
+                    }
+                    if sum > 0 {
+                        out.push(SpanCount {
+                            span: b,
+                            count: sum.min(u128::from(u32::MAX)) as u32,
+                        });
+                    }
+                }
+                out
+            };
+
+        let cases = [
+            // Adjacent, sparse gaps (lo == hi), and overlapping multi-token spans
+            (
+                vec![
+                    SpanCount {
+                        span: (0, 1),
+                        count: 2,
+                    },
+                    SpanCount {
+                        span: (2, 3),
+                        count: 3,
+                    },
+                    SpanCount {
+                        span: (10, 11),
+                        count: 5,
+                    },
+                ],
+                vec![(1, 1), (5, 5), (9, 9), (11, 11), (20, 20)],
+                1,
+            ),
+            // Identical spans excluded (a == b)
+            (
+                vec![
+                    SpanCount {
+                        span: (0, 0),
+                        count: 4,
+                    },
+                    SpanCount {
+                        span: (1, 1),
+                        count: 7,
+                    },
+                    SpanCount {
+                        span: (2, 2),
+                        count: 9,
+                    },
+                    SpanCount {
+                        span: (6, 6),
+                        count: 11,
+                    },
+                ],
+                vec![(0, 0), (1, 1), (2, 2), (6, 6)],
+                1,
+            ),
+            // Exact u32::MAX saturation with subsequent window eviction and self-exclusion:
+            // Naive saturating_add/saturating_sub in u32 would undercount after eviction.
+            (
+                vec![
+                    SpanCount {
+                        span: (0, 0),
+                        count: u32::MAX,
+                    },
+                    SpanCount {
+                        span: (1, 1),
+                        count: u32::MAX,
+                    },
+                    SpanCount {
+                        span: (2, 2),
+                        count: 10,
+                    },
+                    SpanCount {
+                        span: (4, 4),
+                        count: 5,
+                    },
+                ],
+                vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)],
+                1,
+            ),
+            // max_gap == u32::MAX overflow safety
+            (
+                vec![
+                    SpanCount {
+                        span: (0, 0),
+                        count: 3,
+                    },
+                    SpanCount {
+                        span: (u32::MAX - 1, u32::MAX - 1),
+                        count: 4,
+                    },
+                ],
+                vec![(0, 0), (u32::MAX, u32::MAX)],
+                u32::MAX,
+            ),
+        ];
+
+        let mut got = Vec::new();
+        for (prev, next, max_gap) in cases {
+            let expected = brute_force(&prev, &next, max_gap);
+            count_reachable_spans(&prev, &next, max_gap, &mut got);
+            assert_eq!(got, expected, "mismatch for max_gap={max_gap}");
+        }
     }
 
     #[test]
