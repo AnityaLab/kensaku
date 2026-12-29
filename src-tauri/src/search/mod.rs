@@ -986,83 +986,66 @@ impl SearchDispatcher {
             }
         }
 
-        let mut proximity_phrase_strings: Vec<String> = Vec::new();
-
         if has_near {
             let mut involved: HashSet<usize> = HashSet::new();
-            for (i, j, _) in &parsed.proximity {
-                involved.insert(*i);
-                involved.insert(*j);
+            let mut chains: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
+            for &(i, j, distance) in &parsed.proximity {
+                if i >= parsed.terms.len() || j >= parsed.terms.len() {
+                    continue;
+                }
+                involved.insert(i);
+                involved.insert(j);
+                if let Some((ops, dists)) = chains.last_mut()
+                    && ops.last() == Some(&i)
+                {
+                    ops.push(j);
+                    dists.push(distance);
+                } else {
+                    chains.push((vec![i, j], vec![distance]));
+                }
             }
-            for (i, j, distance) in &parsed.proximity {
-                // Pass the canonical `near[x]` form through to the content
-                // index, which knows how to rewrite it into a phrase query.
-                // Terms are sanitized by that rewrite.
-                let expr = format!(
-                    "{} near[{}] {}",
-                    proximity_operand(&parsed.terms[*i]),
-                    distance,
-                    proximity_operand(&parsed.terms[*j])
-                );
-                proximity_phrase_strings.push(expr);
-            }
-            for expr in &proximity_phrase_strings {
-                bm25_groups.push(ContentGroup {
-                    kind: FieldKind::Any,
-                    text: expr.as_str(),
-                    phrase: false,
-                });
+            for (ops, distances) in chains {
+                let mut combined_field = Some(FieldKind::Any);
+                let mut operands: Vec<&str> = Vec::with_capacity(ops.len());
+                for idx in ops {
+                    let term = &parsed.terms[idx];
+                    combined_field = combine_proximity_field(combined_field, &term.field);
+                    operands.push(term.text.as_str());
+                }
+                match combined_field {
+                    Some(kind) => {
+                        bm25_groups.push(ContentGroup::proximity(kind, operands, distances));
+                    }
+                    None => {
+                        bm25_groups.push(ContentGroup::empty());
+                    }
+                }
             }
             for (idx, t) in parsed.terms.iter().enumerate() {
-                if t.is_regex {
+                if t.is_regex || involved.contains(&idx) {
                     continue;
                 }
                 let phrase = t.phrase || is_hyphenated_identifier(&t.text);
-                if involved.contains(&idx) {
-                    // A quoted or hyphenated term next to near[n] keeps its
-                    // own strict adjacency as well as the proximity pair.
-                    if phrase {
-                        match t.field {
-                            TermField::Any => bm25_groups.push(ContentGroup {
-                                kind: FieldKind::Any,
-                                text: t.text.as_str(),
-                                phrase: true,
-                            }),
-                            TermField::Name => bm25_groups.push(ContentGroup {
-                                kind: FieldKind::Name,
-                                text: t.text.as_str(),
-                                phrase: true,
-                            }),
-                            TermField::Content => bm25_groups.push(ContentGroup {
-                                kind: FieldKind::Content,
-                                text: t.text.as_str(),
-                                phrase: true,
-                            }),
-                            TermField::Path => {}
-                        }
-                    }
-                    continue;
-                }
                 match t.field {
                     TermField::Any => {
-                        bm25_groups.push(ContentGroup {
-                            kind: FieldKind::Any,
-                            text: t.text.as_str(),
-                            phrase,
+                        bm25_groups.push(if phrase {
+                            ContentGroup::phrase(FieldKind::Any, t.text.as_str())
+                        } else {
+                            ContentGroup::plain(FieldKind::Any, t.text.as_str())
                         });
                     }
                     TermField::Name => {
-                        bm25_groups.push(ContentGroup {
-                            kind: FieldKind::Name,
-                            text: t.text.as_str(),
-                            phrase,
+                        bm25_groups.push(if phrase {
+                            ContentGroup::phrase(FieldKind::Name, t.text.as_str())
+                        } else {
+                            ContentGroup::plain(FieldKind::Name, t.text.as_str())
                         });
                     }
                     TermField::Content => {
-                        bm25_groups.push(ContentGroup {
-                            kind: FieldKind::Content,
-                            text: t.text.as_str(),
-                            phrase,
+                        bm25_groups.push(if phrase {
+                            ContentGroup::phrase(FieldKind::Content, t.text.as_str())
+                        } else {
+                            ContentGroup::plain(FieldKind::Content, t.text.as_str())
                         });
                     }
                     TermField::Path => {}
@@ -1077,25 +1060,25 @@ impl SearchDispatcher {
                 match t.field {
                     TermField::Any => {
                         fuzzy_terms.push(&t.text);
-                        bm25_groups.push(ContentGroup {
-                            kind: FieldKind::Any,
-                            text: t.text.as_str(),
-                            phrase,
+                        bm25_groups.push(if phrase {
+                            ContentGroup::phrase(FieldKind::Any, t.text.as_str())
+                        } else {
+                            ContentGroup::plain(FieldKind::Any, t.text.as_str())
                         });
                     }
                     TermField::Name => {
                         fuzzy_terms.push(&t.text);
-                        bm25_groups.push(ContentGroup {
-                            kind: FieldKind::Name,
-                            text: t.text.as_str(),
-                            phrase,
+                        bm25_groups.push(if phrase {
+                            ContentGroup::phrase(FieldKind::Name, t.text.as_str())
+                        } else {
+                            ContentGroup::plain(FieldKind::Name, t.text.as_str())
                         });
                     }
                     TermField::Content => {
-                        bm25_groups.push(ContentGroup {
-                            kind: FieldKind::Content,
-                            text: t.text.as_str(),
-                            phrase,
+                        bm25_groups.push(if phrase {
+                            ContentGroup::phrase(FieldKind::Content, t.text.as_str())
+                        } else {
+                            ContentGroup::plain(FieldKind::Content, t.text.as_str())
                         });
                     }
                     TermField::Path => {
@@ -1105,11 +1088,11 @@ impl SearchDispatcher {
             }
         }
         let fuzzy_text = fuzzy_terms.join(" ");
-        let bm25_text: String = bm25_groups
-            .iter()
-            .map(|group| group.text)
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut bm25_text_parts: Vec<&str> = Vec::new();
+        for group in &bm25_groups {
+            group.push_terms(&mut bm25_text_parts);
+        }
+        let bm25_text = bm25_text_parts.join(" ");
         let search_text = if fuzzy_text.is_empty() {
             bm25_text.as_str()
         } else {
@@ -1602,16 +1585,17 @@ impl SearchDispatcher {
             // exact matches without letting n-gram noise outrank them.
             // Quoted phrases and hyphenated identifiers require exact
             // adjacency, so they never enter this tier.
-            let folded_text = bm25_groups
-                .iter()
-                .filter(|group| matches!(group.kind, FieldKind::Any | FieldKind::Content))
-                .map(|group| group.text)
-                .collect::<Vec<_>>()
-                .join(" ");
+            let mut folded_parts: Vec<&str> = Vec::new();
+            for group in &bm25_groups {
+                if matches!(group.kind, FieldKind::Any | FieldKind::Content) {
+                    group.push_terms(&mut folded_parts);
+                }
+            }
+            let folded_text = folded_parts.join(" ");
             let folded_required_groups: Vec<ContentGroup<'_>> = bm25_groups
                 .iter()
-                .copied()
                 .filter(|group| group.kind == FieldKind::Name)
+                .cloned()
                 .collect();
             let exact_candidates = candidates.len();
             let folded_limit = if exact_candidates >= limit {
@@ -1961,17 +1945,23 @@ impl CandidateSet {
     }
 }
 
-/// One operand of a `near[n]` proximity expression.
+/// Intersects the allowed Tantivy fields across operands of a `near[n]` chain.
 ///
-/// A quoted phrase or hyphenated identifier is emitted as a quoted unit so the
-/// content-index rewrite keeps its tokens adjacent inside the combined slop
-/// phrase: `"alpha beta" near[3] gamma` becomes `"alpha beta gamma"~3` instead
-/// of `alpha "beta gamma"~3`, which would let the two `beta` occurrences differ.
-fn proximity_operand(term: &Term) -> String {
-    if term.phrase || is_hyphenated_identifier(&term.text) {
-        format!("\"{}\"", term.text.trim())
-    } else {
-        term.text.clone()
+/// Proximity only holds within one field (`filename` or `content`), so `name:`
+/// combined with `content:` yields `None` (unsatisfiable).
+fn combine_proximity_field(
+    current: Option<FieldKind>,
+    term_field: &TermField,
+) -> Option<FieldKind> {
+    let next = match term_field {
+        TermField::Any | TermField::Path => FieldKind::Any,
+        TermField::Name => FieldKind::Name,
+        TermField::Content => FieldKind::Content,
+    };
+    match (current?, next) {
+        (FieldKind::Any, other) | (other, FieldKind::Any) => Some(other),
+        (a, b) if a == b => Some(a),
+        _ => None,
     }
 }
 
@@ -3655,6 +3645,490 @@ mod tests {
     }
 
     #[test]
+    fn quoted_phrase_near_rejects_separated_phrase_and_sloppy_copy() {
+        let temp = temp_index("near-phrase-304");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/near-304/exact_boundary.txt",
+                "exact_boundary.txt",
+                "alpha beta one two three gamma",
+            ),
+            (
+                "/tmp/kensaku/near-304/adjacent.txt",
+                "adjacent.txt",
+                "alpha beta gamma",
+            ),
+            (
+                "/tmp/kensaku/near-304/later_valid.txt",
+                "later_valid.txt",
+                "alpha x beta foo bar baz qux alpha beta one gamma",
+            ),
+            (
+                "/tmp/kensaku/near-304/reversed_order.txt",
+                "reversed_order.txt",
+                "gamma one two three alpha beta",
+            ),
+            (
+                "/tmp/kensaku/near-304/false_positive.txt",
+                "false_positive.txt",
+                "alpha beta foo bar baz qux quux corge grault alpha x beta gamma",
+            ),
+            (
+                "/tmp/kensaku/near-304/transposed_copy.txt",
+                "transposed_copy.txt",
+                "alpha beta foo bar baz qux quux corge grault beta alpha gamma",
+            ),
+            (
+                "/tmp/kensaku/near-304/too_far.txt",
+                "too_far.txt",
+                "alpha beta one two three four gamma",
+            ),
+            (
+                "/tmp/kensaku/near-304/reversed_too_far.txt",
+                "reversed_too_far.txt",
+                "gamma one two three four alpha beta",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .unwrap();
+            let mut file = entry(i as u64 + 1, path, name);
+            file.extension = Some("txt");
+            db.upsert(&file).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let search_paths = |query: &str| -> Vec<String> {
+            let mut paths: Vec<String> = SearchDispatcher::search_response_fast(
+                query,
+                &metadata,
+                &temp.index,
+                None,
+                false,
+                20,
+                0,
+            )
+            .results
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+            paths.sort();
+            paths
+        };
+
+        let expected = vec![
+            "/tmp/kensaku/near-304/adjacent.txt".to_string(),
+            "/tmp/kensaku/near-304/exact_boundary.txt".to_string(),
+            "/tmp/kensaku/near-304/later_valid.txt".to_string(),
+            "/tmp/kensaku/near-304/reversed_order.txt".to_string(),
+        ];
+
+        assert_eq!(
+            search_paths("\"alpha beta\" near[3] gamma"),
+            expected,
+            "left quoted phrase with near[3]"
+        );
+        assert_eq!(
+            search_paths("gamma near[3] \"alpha beta\""),
+            expected,
+            "right quoted phrase with near[3]"
+        );
+        assert_eq!(
+            search_paths("mode:exhaustive \"alpha beta\" near[3] gamma"),
+            expected,
+            "exhaustive mode must enforce exact phrase proximity"
+        );
+    }
+
+    #[test]
+    fn quoted_phrases_on_both_sides_of_near_enforce_both_phrases() {
+        let temp = temp_index("near-both-phrases");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/near-both/forward.txt",
+                "forward.txt",
+                "alpha beta one two three gamma delta",
+            ),
+            (
+                "/tmp/kensaku/near-both/reverse.txt",
+                "reverse.txt",
+                "gamma delta one two three alpha beta",
+            ),
+            (
+                "/tmp/kensaku/near-both/too_far.txt",
+                "too_far.txt",
+                "alpha beta one two three four gamma delta",
+            ),
+            (
+                "/tmp/kensaku/near-both/both_broken.txt",
+                "both_broken.txt",
+                "alpha beta foo bar baz qux alpha x beta gamma y delta foo bar baz qux gamma delta",
+            ),
+            (
+                "/tmp/kensaku/near-both/left_broken.txt",
+                "left_broken.txt",
+                "alpha beta foo bar baz qux alpha x beta gamma delta foo bar baz qux gamma delta",
+            ),
+            (
+                "/tmp/kensaku/near-both/right_broken.txt",
+                "right_broken.txt",
+                "alpha beta foo bar baz qux alpha beta gamma y delta foo bar baz qux gamma delta",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .unwrap();
+            let mut file = entry(i as u64 + 1, path, name);
+            file.extension = Some("txt");
+            db.upsert(&file).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let mut paths: Vec<String> = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" near[3] \"gamma delta\"",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            20,
+            0,
+        )
+        .results
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+        paths.sort();
+
+        assert_eq!(
+            paths,
+            vec![
+                "/tmp/kensaku/near-both/forward.txt".to_string(),
+                "/tmp/kensaku/near-both/reverse.txt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn near_boundaries_edge_cases_chains_and_field_scopes() {
+        let temp = temp_index("near-edges");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/near-edges/zero_fwd.txt",
+                "zero_fwd.txt",
+                "alpha beta gamma",
+            ),
+            (
+                "/tmp/kensaku/near-edges/zero_rev.txt",
+                "zero_rev.txt",
+                "gamma alpha beta",
+            ),
+            (
+                "/tmp/kensaku/near-edges/one_gap.txt",
+                "one_gap.txt",
+                "alpha beta x gamma",
+            ),
+            (
+                "/tmp/kensaku/near-edges/repeat_ok.txt",
+                "repeat_ok.txt",
+                "alpha alpha one two gamma",
+            ),
+            (
+                "/tmp/kensaku/near-edges/repeat_false.txt",
+                "repeat_false.txt",
+                "alpha alpha foo bar baz qux alpha x alpha gamma",
+            ),
+            (
+                "/tmp/kensaku/near-edges/triple_ok.txt",
+                "triple_ok.txt",
+                "one two three a b target",
+            ),
+            (
+                "/tmp/kensaku/near-edges/triple_false.txt",
+                "triple_false.txt",
+                "one two three foo bar baz qux one x two three target",
+            ),
+            (
+                "/tmp/kensaku/near-edges/hyphen_ok.txt",
+                "hyphen_ok.txt",
+                "301-785-402-0 one two gamma",
+            ),
+            (
+                "/tmp/kensaku/near-edges/hyphen_false.txt",
+                "hyphen_false.txt",
+                "301-785-402-0 foo bar baz qux 301 x 785 402 0 gamma",
+            ),
+            (
+                "/tmp/kensaku/near-edges/chain_ok.txt",
+                "chain_ok.txt",
+                "alpha beta x gamma y delta epsilon",
+            ),
+            (
+                "/tmp/kensaku/near-edges/chain_split.txt",
+                "chain_split.txt",
+                "alpha beta x gamma foo bar baz qux gamma y delta epsilon",
+            ),
+            (
+                "/tmp/kensaku/near-edges/single_alpha.txt",
+                "single_alpha.txt",
+                "alpha",
+            ),
+            (
+                "/tmp/kensaku/near-edges/two_alphas.txt",
+                "two_alphas.txt",
+                "alpha x y alpha",
+            ),
+            (
+                "/tmp/kensaku/near-edges/alpha beta gamma.txt",
+                "alpha beta gamma.txt",
+                "completely unrelated body text",
+            ),
+            (
+                "/tmp/kensaku/near-edges/punct.txt",
+                "punct.txt",
+                "hello, world! one two rust",
+            ),
+            (
+                "/tmp/kensaku/near-edges/punct_false.txt",
+                "punct_false.txt",
+                "hello, world! foo bar baz qux hello x world rust",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .unwrap();
+            let mut file = entry(i as u64 + 1, path, name);
+            file.extension = Some("txt");
+            db.upsert(&file).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let search_names = |query: &str| -> Vec<String> {
+            let mut names: Vec<String> = SearchDispatcher::search_response_fast(
+                query,
+                &metadata,
+                &temp.index,
+                None,
+                false,
+                30,
+                0,
+            )
+            .results
+            .into_iter()
+            .map(|r| r.filename)
+            .collect();
+            names.sort();
+            names
+        };
+
+        // near[0] exact boundary (both forward and reverse, plus filename match)
+        assert_eq!(
+            search_names("\"alpha beta\" near[0] gamma"),
+            vec!["alpha beta gamma.txt", "zero_fwd.txt", "zero_rev.txt"]
+        );
+
+        // content: field scope excludes filename-only match
+        assert_eq!(
+            search_names("content:\"alpha beta\" near[0] gamma"),
+            vec!["zero_fwd.txt", "zero_rev.txt"]
+        );
+
+        // name: field scope matches only filename
+        assert_eq!(
+            search_names("name:\"alpha beta\" near[0] gamma"),
+            vec!["alpha beta gamma.txt"]
+        );
+
+        // near[1] matches 0-gap and 1-gap content hits
+        assert_eq!(
+            search_names("content:\"alpha beta\" near[1] gamma"),
+            vec![
+                "chain_ok.txt",
+                "chain_split.txt",
+                "one_gap.txt",
+                "zero_fwd.txt",
+                "zero_rev.txt"
+            ]
+        );
+
+        // Repeated words inside phrase
+        assert_eq!(
+            search_names("\"alpha alpha\" near[2] gamma"),
+            vec!["repeat_ok.txt"]
+        );
+
+        // 3-word phrase
+        assert_eq!(
+            search_names("\"one two three\" near[2] target"),
+            vec!["triple_ok.txt"]
+        );
+
+        // Hyphenated identifier with near[n]
+        assert_eq!(
+            search_names("301-785-402-0 near[2] gamma"),
+            vec!["hyphen_ok.txt"]
+        );
+
+        // Punctuation inside quoted phrase
+        assert_eq!(
+            search_names("\"hello, world!\" near[2] rust"),
+            vec!["punct.txt"]
+        );
+
+        // Chained near[n] with quoted phrases on both ends
+        assert_eq!(
+            search_names("\"alpha beta\" near[2] gamma near[2] \"delta epsilon\""),
+            vec!["chain_ok.txt"]
+        );
+
+        // Self-proximity requires two distinct occurrences
+        assert_eq!(
+            search_names("content:alpha near[2] content:alpha"),
+            vec!["repeat_false.txt", "repeat_ok.txt", "two_alphas.txt"]
+        );
+
+        // Single-word quoted phrase (exact boundary: 3 intervening words in triple_false.txt)
+        assert_eq!(
+            search_names("\"one\" near[3] target"),
+            vec!["triple_false.txt"]
+        );
+        assert!(search_names("\"one\" near[2] target").is_empty());
+
+        // Disjoint field scopes (`name:` + `content:`) cannot match one field
+        assert!(
+            search_names("name:\"alpha beta\" near[3] content:gamma").is_empty(),
+            "disjoint field scopes in near[n] must return no matches"
+        );
+
+        // Empty operands in near[n] must not panic or fall back to browse mode
+        assert!(
+            search_names("\"\" near[3] \"\"").is_empty(),
+            "empty proximity operands must not return all files"
+        );
+
+        // `near:n` filter syntax shares the same exact proximity semantics
+        assert_eq!(
+            search_names("\"alpha alpha\" near:2 gamma"),
+            vec!["repeat_ok.txt"]
+        );
+
+        // Boolean conjunction, negation, and filter pushdown with near[n]
+        assert_eq!(
+            search_names("\"alpha beta\" near[1] gamma delta ext:txt -split"),
+            vec!["chain_ok.txt"]
+        );
+    }
+
+    #[test]
+    fn proximity_ranking_prefers_more_exact_proximity_hits() {
+        let temp = temp_index("near-ranking");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let docs = [
+            (
+                "/tmp/kensaku/near-rank/once.txt",
+                "once.txt",
+                "alpha beta x gamma filler filler filler filler filler filler",
+            ),
+            (
+                "/tmp/kensaku/near-rank/twice.txt",
+                "twice.txt",
+                "alpha beta x gamma filler alpha beta y gamma filler",
+            ),
+            (
+                "/tmp/kensaku/near-rank/interleaved_miss.txt",
+                "interleaved_miss.txt",
+                "alpha beta filler filler filler filler filler alpha x beta gamma",
+            ),
+        ];
+        for (i, (path, name, content)) in docs.iter().enumerate() {
+            index
+                .add_or_update(Path::new(path), name, content, 0, 0, Some("txt"))
+                .unwrap();
+            let mut file = entry(i as u64 + 1, path, name);
+            file.extension = Some("txt");
+            db.upsert(&file).unwrap();
+        }
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast(
+            "\"alpha beta\" near[3] gamma",
+            &metadata,
+            &temp.index,
+            None,
+            false,
+            10,
+            0,
+        );
+        let names: Vec<&str> = response
+            .results
+            .iter()
+            .map(|r| r.filename.as_str())
+            .collect();
+        assert_eq!(names, vec!["twice.txt", "once.txt"]);
+    }
+
+    #[test]
+    fn quoted_phrase_near_produces_snippet() {
+        let temp = temp_index("near-snippet");
+        let index = temp.index.as_ref().unwrap();
+        let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
+        let file_path = temp.dir.join("notes.txt");
+        let body = "intro words alpha beta mid gamma delta outro words";
+        std::fs::write(&file_path, body).unwrap();
+        let path_str = file_path.to_string_lossy().to_string();
+        index
+            .add_or_update(
+                &file_path,
+                "notes.txt",
+                body,
+                0,
+                body.len() as u64,
+                Some("txt"),
+            )
+            .unwrap();
+        db.upsert(&entry(1, &path_str, "notes.txt")).unwrap();
+        index.commit().unwrap();
+        let metadata = MetadataStore::with_db(db);
+
+        let response = SearchDispatcher::search_response_fast_sorted_with_snippets_and_visual(
+            "\"alpha beta\" near[3] \"gamma delta\"",
+            &metadata,
+            &temp.index,
+            None,
+            None,
+            false,
+            10,
+            0,
+            SortOrder::default(),
+            &[],
+            0,
+            true,
+        );
+        assert_eq!(response.results.len(), 1);
+        let snippet = response.results[0]
+            .snippet
+            .as_deref()
+            .expect("quoted near query must produce a snippet");
+        assert!(
+            snippet.contains("alpha beta"),
+            "snippet should include matched phrase, got: {snippet}"
+        );
+    }
+
+    #[test]
     fn strict_names_outrank_folder_matches_and_plain_words_stay_partial() {
         let temp = temp_index("strict-ranking");
         let db = MetadataDb::open_in_dir(&temp.dir).expect("open metadata db");
@@ -3775,11 +4249,7 @@ mod tests {
             &metadata,
             &candidate_set,
             &candidate_indices,
-            &[ContentGroup {
-                kind: FieldKind::Content,
-                text: "needle",
-                phrase: false,
-            }],
+            &[ContentGroup::plain(FieldKind::Content, "needle")],
             &[],
             EXHAUSTIVE_LIMIT,
             &mut hints,
